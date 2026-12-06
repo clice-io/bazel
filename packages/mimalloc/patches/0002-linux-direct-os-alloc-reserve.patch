@@ -1,0 +1,232 @@
+diff -ruN a/include/mimalloc/internal.h b/include/mimalloc/internal.h
+--- a/include/mimalloc/internal.h
++++ b/include/mimalloc/internal.h
+@@ -187,6 +187,7 @@
+ bool        _mi_os_protect(void* addr, size_t size);
+ 
+ void*       _mi_os_alloc_aligned(size_t size, size_t alignment, bool commit, bool allow_large, mi_memid_t* memid);
++void*       _mi_os_alloc_aligned_reserve(size_t size, size_t alignment, bool commit, bool allow_large, mi_memid_t* memid);
+ void*       _mi_os_alloc_aligned_at_offset(size_t size, size_t alignment, size_t align_offset, bool commit, bool allow_large, mi_memid_t* memid);
+ 
+ void*       _mi_os_get_aligned_hint(size_t try_alignment, size_t size);
+diff -ruN a/include/mimalloc/prim.h b/include/mimalloc/prim.h
+--- a/include/mimalloc/prim.h
++++ b/include/mimalloc/prim.h
+@@ -46,7 +46,7 @@
+ // The `hint_addr` address is either `NULL` or a preferred allocation address but can be ignored.
+ // pre: !commit => !allow_large
+ //      try_alignment >= _mi_os_page_size() and a power of 2
+-int _mi_prim_alloc(void* hint_addr, size_t size, size_t try_alignment, bool commit, bool allow_large, bool* is_large, bool* is_zero, void** addr);
++int _mi_prim_alloc(void* hint_addr, size_t size, size_t try_alignment, bool commit, bool allow_large, bool allow_noreserve, bool* is_large, bool* is_zero, void** addr);
+ 
+ // Commit memory. Returns error code or 0 on success.
+ // For example, on Linux this would make the memory PROT_READ|PROT_WRITE.
+diff -ruN a/src/arena.c b/src/arena.c
+--- a/src/arena.c
++++ b/src/arena.c
+@@ -918,7 +918,7 @@
+     return ENOMEM;
+   }
+   mi_memid_t memid;
+-  void* start = _mi_os_alloc_aligned(size, MI_SEGMENT_ALIGN, commit, allow_large, &memid);
++  void* start = _mi_os_alloc_aligned_reserve(size, MI_SEGMENT_ALIGN, commit, allow_large, &memid);
+   if (start == NULL) return ENOMEM;
+   const bool is_large = memid.is_pinned; // todo: use separate is_large field?
+   if (!mi_manage_os_memory_ex2(start, size, is_large, -1 /* numa node */, exclusive, memid, arena_id)) {
+diff -ruN a/src/os.c b/src/os.c
+--- a/src/os.c
++++ b/src/os.c
+@@ -207,7 +207,7 @@
+ 
+ // Note: the `try_alignment` is just a hint and the returned pointer is not guaranteed to be aligned.
+ // Also `hint_addr` is a hint and may be ignored.
+-static void* mi_os_prim_alloc_at(void* hint_addr, size_t size, size_t try_alignment, bool commit, bool allow_large, bool* is_large, bool* is_zero) {
++static void* mi_os_prim_alloc_at(void* hint_addr, size_t size, size_t try_alignment, bool commit, bool allow_large, bool allow_noreserve, bool* is_large, bool* is_zero) {
+   mi_assert_internal(size > 0 && (size % _mi_os_page_size()) == 0);
+   mi_assert_internal(is_zero != NULL);
+   mi_assert_internal(is_large != NULL);
+@@ -223,7 +223,7 @@
+ 
+   *is_zero = false;
+   void* p = NULL;
+-  int err = _mi_prim_alloc(hint_addr, size, try_alignment, commit, allow_large, is_large, is_zero, &p);
++  int err = _mi_prim_alloc(hint_addr, size, try_alignment, commit, allow_large, allow_noreserve, is_large, is_zero, &p);
+   if (err != 0) {
+     _mi_warning_message("unable to allocate OS memory (error: %d (0x%x), addr: %p, size: 0x%zx bytes, align: 0x%zx, commit: %d, allow large: %d)\n", err, err, hint_addr, size, try_alignment, commit, allow_large);
+   }
+@@ -245,14 +245,14 @@
+   return p;
+ }
+ 
+-static void* mi_os_prim_alloc(size_t size, size_t try_alignment, bool commit, bool allow_large, bool* is_large, bool* is_zero) {
+-  return mi_os_prim_alloc_at(NULL, size, try_alignment, commit, allow_large, is_large, is_zero);
++static void* mi_os_prim_alloc(size_t size, size_t try_alignment, bool commit, bool allow_large, bool allow_noreserve, bool* is_large, bool* is_zero) {
++  return mi_os_prim_alloc_at(NULL, size, try_alignment, commit, allow_large, allow_noreserve, is_large, is_zero);
+ }
+ 
+ 
+ // Primitive aligned allocation from the OS.
+ // This function guarantees the allocated memory is aligned.
+-static void* mi_os_prim_alloc_aligned(size_t size, size_t alignment, bool commit, bool allow_large, mi_memid_t* memid) {
++static void* mi_os_prim_alloc_aligned(size_t size, size_t alignment, bool commit, bool allow_large, bool allow_noreserve, mi_memid_t* memid) {
+   mi_assert_internal(memid!=NULL);
+   mi_assert_internal(alignment >= _mi_os_page_size() && ((alignment & (alignment - 1)) == 0));
+   mi_assert_internal(size > 0 && (size % _mi_os_page_size()) == 0);
+@@ -266,7 +266,7 @@
+   bool os_is_zero = false;
+   void* os_base = NULL;
+   size_t os_size = size;
+-  void* p = mi_os_prim_alloc(size, alignment, commit, allow_large, &os_is_large, &os_is_zero);
++  void* p = mi_os_prim_alloc(size, alignment, commit, allow_large, allow_noreserve, &os_is_large, &os_is_zero);
+   if (p == NULL) return NULL;
+ 
+   // aligned already?
+@@ -284,7 +284,7 @@
+ 
+     if (!mi_os_mem_config.has_partial_free) {  // win32 virtualAlloc cannot free parts of an allocated block
+       // over-allocate uncommitted (virtual) memory
+-      p = mi_os_prim_alloc(over_size, 1 /*alignment*/, false /* commit? */, false /* allow_large */, &os_is_large, &os_is_zero);
++      p = mi_os_prim_alloc(over_size, 1 /*alignment*/, false /* commit? */, false /* allow_large */, allow_noreserve, &os_is_large, &os_is_zero);
+       if (p == NULL) return NULL;
+ 
+       // set p to the aligned part in the full region
+@@ -304,7 +304,7 @@
+     }
+     else  { // mmap can free inside an allocation
+       // overallocate...
+-      p = mi_os_prim_alloc(over_size, 1, commit, false, &os_is_large, &os_is_zero);
++      p = mi_os_prim_alloc(over_size, 1, commit, false, allow_noreserve, &os_is_large, &os_is_zero);
+       if (p == NULL) return NULL;
+ 
+       // and selectively unmap parts around the over-allocated area.
+@@ -339,7 +339,7 @@
+   size = _mi_os_good_alloc_size(size);
+   bool os_is_large = false;
+   bool os_is_zero  = false;
+-  void* p = mi_os_prim_alloc(size, 0, true, false, &os_is_large, &os_is_zero);
++  void* p = mi_os_prim_alloc(size, 0, true, false, false, &os_is_large, &os_is_zero);
+   if (p == NULL) return NULL;
+ 
+   *memid = _mi_memid_create_os(p, size, true, os_is_zero, os_is_large);
+@@ -348,7 +348,7 @@
+   return p;
+ }
+ 
+-void* _mi_os_alloc_aligned(size_t size, size_t alignment, bool commit, bool allow_large, mi_memid_t* memid)
++static void* mi_os_alloc_aligned_ex(size_t size, size_t alignment, bool commit, bool allow_large, bool allow_noreserve, mi_memid_t* memid)
+ {
+   MI_UNUSED(&_mi_os_get_aligned_hint); // suppress unused warnings
+   *memid = _mi_memid_none();
+@@ -356,7 +356,7 @@
+   size = _mi_os_good_alloc_size(size);
+   alignment = _mi_align_up(alignment, _mi_os_page_size());
+ 
+-  void* p = mi_os_prim_alloc_aligned(size, alignment, commit, allow_large, memid );
++  void* p = mi_os_prim_alloc_aligned(size, alignment, commit, allow_large, allow_noreserve, memid );
+   if (p == NULL) return NULL;
+ 
+   mi_assert_internal(memid->mem.os.size >= size);
+@@ -365,6 +365,16 @@
+   return p;
+ }
+ 
++void* _mi_os_alloc_aligned(size_t size, size_t alignment, bool commit, bool allow_large, mi_memid_t* memid)
++{
++  return mi_os_alloc_aligned_ex(size, alignment, commit, allow_large, false, memid);
++}
++
++void* _mi_os_alloc_aligned_reserve(size_t size, size_t alignment, bool commit, bool allow_large, mi_memid_t* memid)
++{
++  return mi_os_alloc_aligned_ex(size, alignment, commit, allow_large, true, memid);
++}
++
+ 
+ mi_decl_nodiscard static void* mi_os_ensure_zero(void* p, size_t size, mi_memid_t* memid) {
+   if (p==NULL || size==0) return p;
+diff -ruN a/src/prim/emscripten/prim.c b/src/prim/emscripten/prim.c
+--- a/src/prim/emscripten/prim.c
++++ b/src/prim/emscripten/prim.c
+@@ -72,8 +72,8 @@
+ extern void* emmalloc_memalign(size_t alignment, size_t size);
+ 
+ // Note: the `try_alignment` is just a hint and the returned pointer is not guaranteed to be aligned.
+-int _mi_prim_alloc(void* hint_addr, size_t size, size_t try_alignment, bool commit, bool allow_large, bool* is_large, bool* is_zero, void** addr) {
+-  MI_UNUSED(try_alignment); MI_UNUSED(allow_large); MI_UNUSED(commit); MI_UNUSED(hint_addr);
++int _mi_prim_alloc(void* hint_addr, size_t size, size_t try_alignment, bool commit, bool allow_large, bool allow_noreserve, bool* is_large, bool* is_zero, void** addr) {
++  MI_UNUSED(try_alignment); MI_UNUSED(allow_large); MI_UNUSED(allow_noreserve); MI_UNUSED(commit); MI_UNUSED(hint_addr);
+   *is_large = false;
+   // TODO: Track the highest address ever seen; first uses of it are zeroes.
+   //       That assumes no one else uses sbrk but us (they could go up,
+diff -ruN a/src/prim/unix/prim.c b/src/prim/unix/prim.c
+--- a/src/prim/unix/prim.c
++++ b/src/prim/unix/prim.c
+@@ -316,7 +316,7 @@
+ #define MI_OS_HAS_HUGE_PAGES  1
+ #endif
+ 
+-static void* unix_mmap(void* addr, size_t size, size_t try_alignment, int protect_flags, bool large_only, bool allow_large, bool* is_large) {
++static void* unix_mmap(void* addr, size_t size, size_t try_alignment, int protect_flags, bool large_only, bool allow_large, bool allow_noreserve, bool* is_large) {
+   #if !defined(MAP_ANONYMOUS)
+   #define MAP_ANONYMOUS  MAP_ANON
+   #endif
+@@ -326,7 +326,7 @@
+   void* p = NULL;
+   const int fd = unix_mmap_fd();
+   int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+-  if (_mi_os_has_overcommit()) {
++  if (_mi_os_has_overcommit() && (allow_noreserve || protect_flags == PROT_NONE)) {
+     flags |= MAP_NORESERVE;
+   }
+   #if defined(PROT_MAX)
+@@ -421,13 +421,13 @@
+ }
+ 
+ // Note: the `try_alignment` is just a hint and the returned pointer is not guaranteed to be aligned.
+-int _mi_prim_alloc(void* hint_addr, size_t size, size_t try_alignment, bool commit, bool allow_large, bool* is_large, bool* is_zero, void** addr) {
++int _mi_prim_alloc(void* hint_addr, size_t size, size_t try_alignment, bool commit, bool allow_large, bool allow_noreserve, bool* is_large, bool* is_zero, void** addr) {
+   mi_assert_internal(size > 0 && (size % _mi_os_page_size()) == 0);
+   mi_assert_internal(commit || !allow_large);
+   mi_assert_internal(try_alignment > 0);
+   *is_zero = true;
+   int protect_flags = (commit ? (PROT_WRITE | PROT_READ) : PROT_NONE);
+-  *addr = unix_mmap(hint_addr, size, try_alignment, protect_flags, false, allow_large, is_large);
++  *addr = unix_mmap(hint_addr, size, try_alignment, protect_flags, false, allow_large, allow_noreserve, is_large);
+   return (*addr != NULL ? 0 : errno);
+ }
+ 
+@@ -568,7 +568,7 @@
+ int _mi_prim_alloc_huge_os_pages(void* hint_addr, size_t size, int numa_node, bool* is_zero, void** addr) {
+   bool is_large = true;
+   *is_zero = true;
+-  *addr = unix_mmap(hint_addr, size, MI_SEGMENT_SIZE, PROT_READ | PROT_WRITE, true, true, &is_large);
++  *addr = unix_mmap(hint_addr, size, MI_SEGMENT_SIZE, PROT_READ | PROT_WRITE, true, true, false, &is_large);
+   if (*addr != NULL && numa_node >= 0 && numa_node < (8*MI_INTPTR_SIZE - 1)) { // at most 63 nodes
+     unsigned long numa_mask = (1UL << numa_node);
+     // TODO: does `mbind` work correctly for huge OS pages? should we
+diff -ruN a/src/prim/wasi/prim.c b/src/prim/wasi/prim.c
+--- a/src/prim/wasi/prim.c
++++ b/src/prim/wasi/prim.c
+@@ -119,8 +119,8 @@
+ }
+ 
+ // Note: the `try_alignment` is just a hint and the returned pointer is not guaranteed to be aligned.
+-int _mi_prim_alloc(void* hint_addr, size_t size, size_t try_alignment, bool commit, bool allow_large, bool* is_large, bool* is_zero, void** addr) {
+-  MI_UNUSED(allow_large); MI_UNUSED(commit); MI_UNUSED(hint_addr);
++int _mi_prim_alloc(void* hint_addr, size_t size, size_t try_alignment, bool commit, bool allow_large, bool allow_noreserve, bool* is_large, bool* is_zero, void** addr) {
++  MI_UNUSED(allow_large); MI_UNUSED(allow_noreserve); MI_UNUSED(commit); MI_UNUSED(hint_addr);
+   *is_large = false;
+   *is_zero = false;
+   *addr = mi_prim_mem_grow(size, try_alignment);
+diff -ruN a/src/prim/windows/prim.c b/src/prim/windows/prim.c
+--- a/src/prim/windows/prim.c
++++ b/src/prim/windows/prim.c
+@@ -355,7 +355,8 @@
+   return p;
+ }
+ 
+-int _mi_prim_alloc(void* hint_addr, size_t size, size_t try_alignment, bool commit, bool allow_large, bool* is_large, bool* is_zero, void** addr) {
++int _mi_prim_alloc(void* hint_addr, size_t size, size_t try_alignment, bool commit, bool allow_large, bool allow_noreserve, bool* is_large, bool* is_zero, void** addr) {
++  MI_UNUSED(allow_noreserve);
+   mi_assert_internal(size > 0 && (size % _mi_os_page_size()) == 0);
+   mi_assert_internal(commit || !allow_large);
+   mi_assert_internal(try_alignment > 0);

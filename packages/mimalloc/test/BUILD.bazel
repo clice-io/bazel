@@ -19,3 +19,9 @@ cc_test(
     srcs = ["footprint_test.c"],
     deps = ["@mimalloc"],
 )
+
+cc_test(
+    name = "overcommit_test",
+    srcs = ["overcommit_test.c"],
+    deps = ["@mimalloc"],
+)
