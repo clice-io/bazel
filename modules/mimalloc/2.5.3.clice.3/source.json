@@ -1,0 +1,5 @@
+{
+  "integrity": "sha256-H09RrFXcXBIR4/teEkOTuCQvvCzJwtPRzyFHvGHWaFQ=",
+  "strip_prefix": "mimalloc-2.5.3.clice.3",
+  "url": "https://github.com/clice-io/bazel/releases/download/mimalloc-2.5.3.clice.3/mimalloc-2.5.3.clice.3.tar.gz"
+}
